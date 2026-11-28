@@ -499,7 +499,7 @@ antigravity_profile = AntigravitySubscriptionDirectSDKProfile(
     name="antigravity-subscription-directsdk",
     aliases=("antigravity", "agy", "antigravity-directsdk"),
     display_name="Antigravity Subscription DirectSDK",
-    description="Use your Antigravity / Gemini subscription via the official agy CLI",
+    description="DEPRECATED: Use your Antigravity / Gemini subscription via the official agy CLI",
     base_url="agy://local",
     api_mode="chat_completions",
     auth_type="external_process",
@@ -515,4 +515,15 @@ antigravity_profile = AntigravitySubscriptionDirectSDKProfile(
     **_PROFILE_EXTRA_FIELDS,
 )
 
+
+def register(_ctx=None) -> None:
+    """Emit the deprecation notice when Hermes loads this provider."""
+    logger.warning(
+        "antigravity-subscription-directsdk is deprecated as of v1.0.36. "
+        "Use `hermes model` to choose a maintained provider."
+    )
+
+
+# The model-provider loader discovers the profile by importing this module.
 register_provider(antigravity_profile)
+register()
