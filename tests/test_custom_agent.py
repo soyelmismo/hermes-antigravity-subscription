@@ -1,11 +1,14 @@
-"""Tests for the agent agy runs as (issue #16).
+"""Tests for the optional custom agent agy can run as (issue #16).
 
 agy's default agent puts its own persona prompt and its run_command /
 write_file / edit_file tools ahead of everything the plugin sends. The plugin
-names an agent of its own instead, declared with excludeDefaultComponents, and
-falls back to the default agent whenever that agent cannot be used: an agy
-older than the verified floor, an opt-out, an unwritable home, or a spawn agy
-rejects. The texts agy answers with are verbatim from agy 1.5.16.
+can name a minimal custom agent instead (declared with excludeDefaultComponents),
+but agy 1.5.17+ bills custom agents at 4x Gemini quota (antigravity-cli#1890),
+so it is opt-in via ANTIGRAVITY_ENABLE_CUSTOM_AGENT and defaults to agy's
+default agent. Even when opted in, it falls back to the default agent on
+ANTIGRAVITY_DISABLE_CUSTOM_AGENT, an agy older than the verified floor, an
+unwritable home, or a spawn agy rejects. The rejection texts are verbatim from
+agy 1.5.16.
 """
 
 import json
@@ -62,12 +65,28 @@ class CustomAgentArgsTests(unittest.TestCase):
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)
         supported = patch("custom_agent.agy_version", return_value=MIN_AGY_VERSION)
-        supported.start()
+        self.agy_version_mock = supported.start()
         self.addCleanup(supported.stop)
         environment = patch.dict(os.environ)
         environment.start()
         self.addCleanup(environment.stop)
+        os.environ["ANTIGRAVITY_ENABLE_CUSTOM_AGENT"] = "1"
         os.environ.pop("ANTIGRAVITY_DISABLE_CUSTOM_AGENT", None)
+
+    def test_defaults_to_default_agent_without_probing_or_writing_definition(self):
+        os.environ.pop("ANTIGRAVITY_ENABLE_CUSTOM_AGENT", None)
+        with patch("custom_agent.agy_version", return_value=(1, 5, 19)) as probe:
+            self.assertEqual(custom_agent_args("agy", self.home), [])
+            probe.assert_not_called()
+        self.assertFalse(agent_path(self.home).exists())
+        for value in ("", "0", "false", "no", "off"):
+            with patch.dict(os.environ, {"ANTIGRAVITY_ENABLE_CUSTOM_AGENT": value}):
+                self.assertEqual(custom_agent_args("agy", self.home), [], value)
+
+    def test_truthy_opt_in_values_enable_the_custom_agent(self):
+        for value in ("1", "true", "YES", " on "):
+            with patch.dict(os.environ, {"ANTIGRAVITY_ENABLE_CUSTOM_AGENT": value}):
+                self.assertEqual(custom_agent_args("agy", self.home), ["--agent", AGENT_NAME], value)
 
     def test_names_the_agent_and_writes_its_definition_under_the_isolated_home(self):
         self.assertEqual(custom_agent_args("agy", self.home), ["--agent", AGENT_NAME])
@@ -100,11 +119,11 @@ class CustomAgentArgsTests(unittest.TestCase):
         with patch("custom_agent.agy_version", return_value=None):
             self.assertEqual(custom_agent_args("agy", self.home), [])
 
-    def test_the_opt_out_runs_the_default_agent(self):
+    def test_the_opt_out_overrides_opt_in_and_runs_the_default_agent(self):
         for value in ("1", "true", "YES", " on "):
-            with patch.dict(os.environ, {"ANTIGRAVITY_DISABLE_CUSTOM_AGENT": value}):
+            with patch.dict(os.environ, {"ANTIGRAVITY_ENABLE_CUSTOM_AGENT": "1", "ANTIGRAVITY_DISABLE_CUSTOM_AGENT": value}):
                 self.assertEqual(custom_agent_args("agy", self.home), [], value)
-        with patch.dict(os.environ, {"ANTIGRAVITY_DISABLE_CUSTOM_AGENT": "0"}):
+        with patch.dict(os.environ, {"ANTIGRAVITY_ENABLE_CUSTOM_AGENT": "1", "ANTIGRAVITY_DISABLE_CUSTOM_AGENT": "0"}):
             self.assertEqual(custom_agent_args("agy", self.home), ["--agent", AGENT_NAME])
 
     def test_a_home_that_cannot_be_written_runs_the_default_agent(self):
@@ -121,6 +140,10 @@ class RejectionTests(unittest.TestCase):
         supported = patch("custom_agent.agy_version", return_value=MIN_AGY_VERSION)
         supported.start()
         self.addCleanup(supported.stop)
+        environment = patch.dict(os.environ, {"ANTIGRAVITY_ENABLE_CUSTOM_AGENT": "1"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("ANTIGRAVITY_DISABLE_CUSTOM_AGENT", None)
 
     def test_an_agent_agy_cannot_find_is_dropped_for_the_rest_of_the_process(self):
         self.assertEqual(custom_agent_args("agy", self.home), ["--agent", AGENT_NAME])
@@ -203,6 +226,10 @@ class ClientSpawnTests(unittest.TestCase):
         supported = patch("custom_agent.agy_version", return_value=MIN_AGY_VERSION)
         supported.start()
         self.addCleanup(supported.stop)
+        environment = patch.dict(os.environ, {"ANTIGRAVITY_ENABLE_CUSTOM_AGENT": "1"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("ANTIGRAVITY_DISABLE_CUSTOM_AGENT", None)
         import models
 
         models._catalog_cache = None
@@ -230,6 +257,17 @@ class ClientSpawnTests(unittest.TestCase):
         client = AntigravityClient(cwd=self.cwd, **kwargs)
         self.addCleanup(client.close)
         return client
+
+    def test_the_worker_uses_the_default_agent_when_not_opted_in(self):
+        os.environ.pop("ANTIGRAVITY_ENABLE_CUSTOM_AGENT", None)
+        client = self._client()
+        with self._popen(_answering("hello")):
+            list(client.chat.completions.create(
+                model="gemini-3.8-flash", messages=[{"role": "user", "content": "hi"}], stream=True
+            ))
+        spawn = self.spawns[0]
+        self.assertNotIn("--agent", spawn)
+        self.assertFalse(agent_path(client._isolated_home).exists())
 
     def test_the_worker_is_spawned_as_the_custom_agent(self):
         client = self._client()

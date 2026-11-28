@@ -23,9 +23,14 @@ can you call":
 stream._is_permitted_native_media_step). agy adds ``manage_task`` on its own;
 stream.py neutralizes it like any other native step.
 
-Everything here degrades to the default agent: an agy older than the version
-this was verified on, an opt-out, an unwritable home, or a spawn agy rejects
-all leave the spawn arguments exactly as they were before this module existed.
+Opt-in by default: starting in agy 1.5.17, Google bills custom-agent
+conversations (``--agent``, including ``mainAgent: true`` / ``subagent: false``
+with no tools) at 4x Gemini 5-hour and weekly quota per token
+(google-antigravity/antigravity-cli#1890). To avoid silent 4x quota burn, the
+plugin runs agy's default agent unless ``ANTIGRAVITY_ENABLE_CUSTOM_AGENT`` is
+explicitly enabled. ``ANTIGRAVITY_DISABLE_CUSTOM_AGENT`` remains honored and
+takes precedence. An agy older than the version this was verified on, an
+unwritable home, or a spawn agy rejects all degrade to the default agent too.
 """
 
 from __future__ import annotations
@@ -54,6 +59,7 @@ AGENT_NAME = "hermes-inference-backend"
 # that version.
 MIN_AGY_VERSION = (1, 5, 16)
 
+_ENABLE_ENV = "ANTIGRAVITY_ENABLE_CUSTOM_AGENT"
 _DISABLE_ENV = "ANTIGRAVITY_DISABLE_CUSTOM_AGENT"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
@@ -119,6 +125,10 @@ def agy_version(command: str, env: dict[str, str] | None = None) -> tuple[int, .
     return version
 
 
+def _opted_in() -> bool:
+    return os.environ.get(_ENABLE_ENV, "").strip().lower() in _TRUTHY
+
+
 def _opted_out() -> bool:
     return os.environ.get(_DISABLE_ENV, "").strip().lower() in _TRUTHY
 
@@ -131,11 +141,14 @@ def agent_path(isolated_home: Path | str) -> Path:
 def custom_agent_args(command: str, isolated_home: Path | str) -> list[str]:
     """``--agent`` arguments for an agy spawn, or ``[]`` to run agy's default agent.
 
-    Writes the definition under the isolated HOME on the way, so a spawn never
-    names an agent agy cannot find. The file lives beside agy's own state, not
-    in the working directory, and goes away with the session's temp dir.
+    Returns ``[]`` unless ``ANTIGRAVITY_ENABLE_CUSTOM_AGENT`` is explicitly
+    enabled (and ``ANTIGRAVITY_DISABLE_CUSTOM_AGENT`` is not set). When
+    enabled, writes the definition under the isolated HOME on the way, so a
+    spawn never names an agent agy cannot find. The file lives beside agy's
+    own state, not in the working directory, and goes away with the session's
+    temp dir.
     """
-    if _rejected or _opted_out():
+    if _rejected or _opted_out() or not _opted_in():
         return []
     try:
         from .process import build_child_env

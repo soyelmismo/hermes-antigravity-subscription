@@ -395,7 +395,8 @@ class SegmentedSendTests(unittest.TestCase):
         self.pending.append(proc)
         c = self._client()
         # The client names the agent itself; a spawn overwrites the flag.
-        with patch.object(custom_agent, "agy_version", return_value=custom_agent.MIN_AGY_VERSION), \
+        with patch.dict(os.environ, {"ANTIGRAVITY_ENABLE_CUSTOM_AGENT": "1"}), \
+                patch.object(custom_agent, "agy_version", return_value=custom_agent.MIN_AGY_VERSION), \
                 patch.object(stream_module, "note_custom_agent_rejection", return_value=True) as note:
             with self.assertRaisesRegex(RuntimeError, "unknown agent"):
                 list(c.chat.completions.create(model=GEMINI, messages=_history(), stream=True))
