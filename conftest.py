@@ -92,6 +92,8 @@ def _agy_default_agent(monkeypatch):
     keeps them at the baseline; tests of the custom agent patch a version in.
     The plugin's modules load under two names (see above), so both are covered.
     """
+    monkeypatch.delenv("ANTIGRAVITY_ENABLE_CUSTOM_AGENT", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_DISABLE_CUSTOM_AGENT", raising=False)
     for name in ("custom_agent", f"{CANONICAL_MODULE}.custom_agent"):
         module = importlib.import_module(name)
         monkeypatch.setattr(module, "agy_version", lambda command, env=None: None)
