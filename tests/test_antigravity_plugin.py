@@ -92,6 +92,13 @@ class AntigravityPluginTests(unittest.TestCase):
         self.assertEqual(profile.auth_type, "external_process")
         self.assertEqual(profile.api_mode, "chat_completions")
 
+    def test_deprecation_visible_in_provider_description_and_on_load(self):
+        self.assertTrue(_pkg.antigravity_profile.description.startswith("DEPRECATED:"))
+        with self.assertLogs(_pkg.__name__, level="WARNING") as captured:
+            _pkg.register(object())
+        self.assertIn("deprecated as of v1.0.36", captured.output[0])
+        self.assertIn("hermes model", captured.output[0])
+
     def test_registry_profile_is_the_source_tree_under_test(self):
         # $HERMES_HOME/plugins/ can hold a second copy of this plugin: a dev box
         # with the plugin installed, or a fork branch checked out elsewhere.

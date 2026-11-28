@@ -1,5 +1,8 @@
 # Antigravity Subscription DirectSDK Provider for Hermes Agent
 
+> [!WARNING]
+> **Deprecated as of v1.0.36.** Existing installations can still use this provider. For new setups, choose a maintained provider in `hermes model`.
+
 <p align="center">
   <img src="assets/banner.jpg" alt="Antigravity Subscription DirectSDK Banner" width="100%" />
 </p>
@@ -57,6 +60,18 @@ This plugin lets Hermes use Gemini and Claude models through your existing Antig
 > **Trajectory Persistence & Context Length**: Multi-turn sessions persist across worker restarts via `agy --conversation <id>`, sending only incremental deltas on each turn. This bypasses `agy`'s single-message prompt trimmer. The plugin declares 239,000 tokens for Claude routes to Hermes (configurable via `HERMES_ANTIGRAVITY_CONTEXT_LENGTH` or `ANTIGRAVITY_CONTEXT_LENGTH`), ensuring Hermes auto-compaction triggers safely below `agy`'s internal checkpoint threshold (239,616 tokens / 256k - 16k output tokens) and preserves sovereign context control. Conversation databases are strictly isolated inside the worker's private temp directory and automatically purged on session resets (`/new`).
 
 ### Prompt recovery and delivery diagnostics
+
+Hermes prompt-cache warming is unsupported on the Antigravity CLI route. `agy`
+does not expose an enforceable replay output-token cap, so Hermes skips warm-up
+requests rather than sending unbounded completions. Normal cache reads still work
+and are reported when `agy` returns them. If cache reuse matters, group related
+work and minimize long pauses between turns. See [issue #83](https://github.com/soyelmismo/hermes-antigravity-subscription/issues/83).
+
+The prompt builder budgets each request in UTF-8 bytes as well as tokens, keeping
+wire prompts below the observed 191,583-byte single-turn limit by default. It
+reduces older context first and can learn a smaller limit from explicit `agy`
+truncation notices. Set `HERMES_ANTIGRAVITY_PROMPT_BYTES` to override the budget's
+underlying cap (`0` disables this byte guard). See [issue #80](https://github.com/soyelmismo/hermes-antigravity-subscription/issues/80).
 
 Tool-result turns restate the latest real user request in both full prompts and
 worker deltas. Empty-response recovery nudges remain in the transcript, but do not
