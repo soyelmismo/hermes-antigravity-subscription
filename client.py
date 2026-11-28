@@ -1250,6 +1250,7 @@ class AntigravityClient:
             followup_segments=segments[1:],
             close_stdin_after_segments=True,
             media_paths=media_paths,
+            buffer_tool_turns=True if not stream else None,
         )
         if stream:
             return stream_iter
@@ -1406,6 +1407,7 @@ class AntigravityClient:
                     followup_segments=followup_segments,
                     native_block_retry=native_block_retry,
                     media_paths=turn_media_paths,
+                    buffer_tool_turns=True if not stream else None,
                 )
                 if stream:
                     return stream_iter
@@ -1468,6 +1470,7 @@ class AntigravityClient:
                         followup_segments=followup_segments,
                         native_block_retry=native_block_retry,
                         media_paths=turn_media_paths,
+                        buffer_tool_turns=True,
                     )
                 try:
                     self._raise_if_cancelled()

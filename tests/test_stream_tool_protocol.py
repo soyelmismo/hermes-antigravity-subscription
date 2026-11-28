@@ -134,8 +134,8 @@ def test_incomplete_second_tool_block_after_a_complete_call_fails():
 
     assert "incomplete tool call block" in str(ctx.value)
     calls, _contents, finishes = _consumed(chunks)
-    # Even a complete call is provisional until the entire turn validates.
-    assert calls == []
+    # Under default live streaming, the first complete call already streamed.
+    assert [call.id for call in calls] == ["same"]
     assert finishes == []
 
 
@@ -415,7 +415,7 @@ def test_stream_cut_inside_opening_tag_after_a_complete_call_fails(tail):
 
     assert "incomplete tool call block" in str(ctx.value)
     calls, contents, finishes = _consumed(chunks)
-    assert calls == []
+    assert [call.id for call in calls] == ["same"]
     assert contents == []
     assert finishes == []
 
@@ -450,7 +450,7 @@ def test_stream_cut_inside_closing_tag_after_a_complete_call_fails():
 
     assert "incomplete tool call block" in str(ctx.value)
     calls, _contents, finishes = _consumed(chunks)
-    assert calls == []
+    assert [call.id for call in calls] == ["same"]
     assert finishes == []
 
 
