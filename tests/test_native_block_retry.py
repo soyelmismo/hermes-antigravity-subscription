@@ -108,7 +108,7 @@ class NativeBlockRetryTests(unittest.TestCase):
         with patch("subprocess.Popen", return_value=bad), patch.object(client, "_terminate_process") as terminate:
             stream = client.chat.completions.create(model=MODEL, messages=retry, tools=TOOLS, stream=True)
             with self.assertRaisesRegex(NativeToolProtocolError, "native tool protocol.*terminal") as caught:
-                next(stream)
+                list(stream)
             terminate.assert_called_once_with(bad)
         verdict = classify_api_error(caught.exception, provider="antigravity-subscription-directsdk")
         self.assertEqual(verdict.reason, FailoverReason.incomplete_response)

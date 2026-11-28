@@ -298,6 +298,52 @@ _MAX_TOOL_CALL_CORRECTIONS = 2
 # would kill live turns.
 _DEFAULT_STREAM_STALL_SECONDS = 300.0
 _STREAM_STALL_ENV = "ANTIGRAVITY_STREAM_STALL_SECONDS"
+_BUFFER_TOOL_TURNS_ENV = "ANTIGRAVITY_BUFFER_TOOL_TURNS"
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+
+# Models occasionally emit simulated "Tool Result (<id>):" headers after
+# <tool_call> blocks, wasting tokens, inventing follow-up calls, or stalling.
+_HALLUCINATED_TOOL_RESULT_RE = re.compile(
+    r"(?:^|\n)[ \t]*Tool Result \([^)\r\n]{1,128}\):"
+)
+_HALLUCINATION_TAIL_LIMIT = 256
+
+
+def _buffer_tool_turns() -> bool:
+    """Whether to buffer tool-enabled chunks until turn validation completes."""
+    return os.environ.get(_BUFFER_TOOL_TURNS_ENV, "").strip().lower() in _TRUTHY_VALUES
+
+
+def _truncate_after_hallucinated_tool_result(
+    text: str, state: _MarkdownCodeState | None = None
+) -> str:
+    """Drop text from a hallucinated ``Tool Result (<id>):`` after a closed ``<tool_call>``."""
+    if "Tool Result (" not in text or "<tool_call" not in text:
+        return text
+    probe = state.clone() if state is not None else _MarkdownCodeState()
+    pos = 0
+    saw_call = False
+    while pos < len(text):
+        idx = _find_unquoted_tool_call_open(text[pos:], probe)
+        if idx == -1:
+            if saw_call:
+                match = _HALLUCINATED_TOOL_RESULT_RE.search(text[pos:])
+                if match is not None:
+                    return text[:pos + match.start()]
+            return text
+        segment = text[pos:pos + idx]
+        if saw_call:
+            match = _HALLUCINATED_TOOL_RESULT_RE.search(segment)
+            if match is not None:
+                return text[:pos + match.start()]
+        probe.advance(segment)
+        open_pos = pos + idx
+        close_idx = _find_tool_call_close(text, open_pos)
+        if close_idx == -1:
+            return text
+        pos = close_idx + len(_TOOL_CALL_CLOSE)
+        saw_call = True
+    return text
 
 
 def _stream_stall_seconds() -> float:
@@ -366,6 +412,7 @@ class AntigravityStream(Iterator[Any]):
         close_stdin_after_segments: bool = False,
         native_block_retry: bool = False,
         media_paths: set[str] | frozenset[str] | None = None,
+        buffer_tool_turns: bool | None = None,
     ):
         # Loud pairing, not a defaulted bool (review nit): a future site
         # passing worker_lock WITHOUT worker_lock_held would silently never
@@ -387,6 +434,9 @@ class AntigravityStream(Iterator[Any]):
         self.model = model
         self.timeout = timeout
         self.has_tools = bool(tools)
+        self._buffer_tool_turns = (
+            _buffer_tool_turns() if buffer_tool_turns is None else bool(buffer_tool_turns)
+        )
         self._native_block_retry = native_block_retry
         self.is_worker = is_worker
         self.worker_lock = worker_lock
@@ -1012,14 +1062,20 @@ class AntigravityStream(Iterator[Any]):
                 f"{part + 1}/{self._segment_total}: {exc}"
             ) from exc
 
+    def _terminate_runaway_process(self) -> None:
+        """Kill an agy subprocess still generating ignored hallucinated output."""
+        if self.is_worker and self.proc is getattr(self.client, "_worker_proc", None):
+            self.client._terminate_worker()
+        else:
+            self.client._terminate_process(self.proc)
+
     def _stream_generator(self) -> Iterator[Any]:
-        if not self.has_tools:
+        if not self.has_tools or not self._buffer_tool_turns:
             yield from self._read_turn()
             return
 
-        # Hermes treats an exception after visible deltas as truncation, not
-        # a provider failure. Keep tool-enabled output provisional until the
-        # turn has passed its protocol checks, including any late native step.
+        # Opt-in provisional buffering (ANTIGRAVITY_BUFFER_TOOL_TURNS=1): hold
+        # non-final chunks until the turn passes its protocol checks.
         pending: list[Any] = []
         with contextlib.closing(self._read_turn()) as turn:
             for chunk in turn:
@@ -1082,7 +1138,19 @@ class AntigravityStream(Iterator[Any]):
         # agy attempted a native tool invocation (security neutralization)?
         saw_result = False
         neutralized_tool_step = False
+        hallucinated_tool_result = False
+        hallucination_tail = ""
         success = False
+
+        def _saw_hallucinated_tool_result(text: str) -> bool:
+            nonlocal hallucination_tail
+            if not has_tool_calls or not text:
+                return False
+            combined = hallucination_tail + text
+            if _HALLUCINATED_TOOL_RESULT_RE.search(combined):
+                return True
+            hallucination_tail = combined[-_HALLUCINATION_TAIL_LIMIT:]
+            return False
         start_time = time.monotonic()
         # File mtimes are wall-clock epoch seconds; durations and deadlines
         # use the monotonic clock. Keep the two apart: passing a monotonic
@@ -1260,8 +1328,10 @@ class AntigravityStream(Iterator[Any]):
                             # iterator. Only the first block on the owned worker
                             # can request Hermes' corrective retry.
                             if not (
-                                self.has_tools and self._worker_lock_held
+                                self.has_tools
+                                and self._worker_lock_held
                                 and not self._native_block_retry
+                                and (self._buffer_tool_turns or (not has_content and not has_tool_calls))
                             ):
                                 raise NativeToolProtocolError(
                                     "Antigravity native tool protocol failure: "
@@ -1313,6 +1383,7 @@ class AntigravityStream(Iterator[Any]):
                                             accepted_calls = self._accept_calls(parsed_calls)
                                             if accepted_calls:
                                                 has_tool_calls = True
+                                                hallucination_tail = ""
                                                 for call_delta in identify_calls(accepted_calls):
                                                     yield self._make_chunk(tool_calls=[call_delta])
                                             if extra_text and not has_tool_calls:
@@ -1328,9 +1399,15 @@ class AntigravityStream(Iterator[Any]):
                                         if idx > 0:
                                             safe_text = text_buffer[:idx]
                                             md_state.advance(safe_text)
+                                            if _saw_hallucinated_tool_result(safe_text):
+                                                hallucinated_tool_result = True
+                                                text_buffer = ""
+                                                stop_reason = "hallucinated tool result truncated"
+                                                break
                                             if not has_tool_calls:
                                                 has_content = True
                                                 yield self._make_chunk(content=safe_text)
+                                        hallucination_tail = ""
                                         text_buffer = text_buffer[idx:]
                                         in_tool_call = True
                                         tool_close_scan_from = 0
@@ -1342,6 +1419,11 @@ class AntigravityStream(Iterator[Any]):
                                             probe.advance(safe_text)
                                             if probe.in_code():
                                                 md_state.advance(text_buffer)
+                                                if _saw_hallucinated_tool_result(text_buffer):
+                                                    hallucinated_tool_result = True
+                                                    text_buffer = ""
+                                                    stop_reason = "hallucinated tool result truncated"
+                                                    break
                                                 if not has_tool_calls:
                                                     has_content = True
                                                     yield self._make_chunk(content=text_buffer)
@@ -1349,6 +1431,11 @@ class AntigravityStream(Iterator[Any]):
                                             else:
                                                 if safe_text:
                                                     md_state.advance(safe_text)
+                                                    if _saw_hallucinated_tool_result(safe_text):
+                                                        hallucinated_tool_result = True
+                                                        text_buffer = ""
+                                                        stop_reason = "hallucinated tool result truncated"
+                                                        break
                                                     if not has_tool_calls:
                                                         has_content = True
                                                         yield self._make_chunk(content=safe_text)
@@ -1356,10 +1443,22 @@ class AntigravityStream(Iterator[Any]):
                                                 break
                                         else:
                                             md_state.advance(text_buffer)
+                                            if _saw_hallucinated_tool_result(text_buffer):
+                                                hallucinated_tool_result = True
+                                                text_buffer = ""
+                                                stop_reason = "hallucinated tool result truncated"
+                                                break
                                             if not has_tool_calls:
                                                 has_content = True
                                                 yield self._make_chunk(content=text_buffer)
                                             text_buffer = ""
+                            if hallucinated_tool_result:
+                                logger.warning(
+                                    "Antigravity emitted hallucinated Tool Result after tool call(s); "
+                                    "terminating process and returning emitted tool calls."
+                                )
+                                self._terminate_runaway_process()
+                                break
 
                 elif event_type == "result":
                     res = event.get("result", {})
@@ -1382,8 +1481,9 @@ class AntigravityStream(Iterator[Any]):
                         if not text_buffer and not has_content and not has_tool_calls:
                             text_buffer = res.get("response", "") or ""
                         if text_buffer and not in_tool_call and _has_closed_tool_call_frame(text_buffer, md_state):
+                            trimmed = _truncate_after_hallucinated_tool_result(text_buffer, md_state)
                             parsed_calls, extra_text = _parse_tool_block(
-                                text_buffer, state=md_state, tool_schemas=self._tool_schemas
+                                trimmed, state=md_state, tool_schemas=self._tool_schemas
                             )
                             accepted_calls = self._accept_calls(parsed_calls)
                             if accepted_calls:
@@ -1498,8 +1598,9 @@ class AntigravityStream(Iterator[Any]):
                 )
             if text_buffer and not has_tool_calls and not neutralized_tool_step:
                 if self.has_tools or "<tool_call>" in text_buffer:
+                    trimmed = _truncate_after_hallucinated_tool_result(text_buffer, md_state)
                     parsed_calls, extra_text = _parse_tool_block(
-                        text_buffer, state=md_state, tool_schemas=self._tool_schemas
+                        trimmed, state=md_state, tool_schemas=self._tool_schemas
                     )
                     accepted_calls = self._accept_calls(parsed_calls)
                     if accepted_calls:
@@ -1604,7 +1705,7 @@ class AntigravityStream(Iterator[Any]):
                 # cannot be retracted -- Hermes aggregates a stream that
                 # raises mid-way, so failing the turn is the only honest
                 # outcome.
-                if not neutralized_tool_step and not success:
+                if not neutralized_tool_step and not hallucinated_tool_result and not success:
                     raise RuntimeError(
                         "Antigravity execution failed: "
                         + self._empty_result_message(
@@ -1686,7 +1787,7 @@ class AntigravityStream(Iterator[Any]):
                 # cannot be retracted -- Hermes aggregates a stream that
                 # raises mid-way -- so the turn fails, and the finally's
                 # close() terminates the worker that broke it.
-                if not neutralized_tool_step and not success:
+                if not neutralized_tool_step and not hallucinated_tool_result and not success:
                     raise RuntimeError(
                         "Antigravity execution failed: "
                         + self._empty_result_message(
@@ -1714,7 +1815,7 @@ class AntigravityStream(Iterator[Any]):
             # Heuristic only (issue #29), restricted to comparable full sends.
             # Include cache reads conservatively; never change reported usage.
             watch = self.delivery_watch
-            if watch is not None and self.prompt_chars:
+            if watch is not None and self.prompt_chars and not hallucinated_tool_result:
                 watch.observe(
                     self.prompt_chars, turn_usage.prompt_tokens,
                     sample_key=self.delivery_sample_key,
@@ -1728,7 +1829,8 @@ class AntigravityStream(Iterator[Any]):
                 model=self.model,
                 usage=turn_usage.as_chat_usage(),
             )
-            self._finished = True
+            if not hallucinated_tool_result:
+                self._finished = True
         except Exception:
             # A turn that already set success=True at its result event can
             # still fail afterwards: _early_error surfacing in the post-loop
@@ -1757,7 +1859,7 @@ class AntigravityStream(Iterator[Any]):
             if watchdog_thread and watchdog_thread.is_alive():
                 watchdog_thread.join(timeout=0.2)
             if self.is_worker:
-                if (success and not self._interrupted
+                if (success and not hallucinated_tool_result and not self._interrupted
                         and getattr(self.client, "_cancelled", False) is not True):
                     last_assistant = (
                         None
