@@ -294,7 +294,10 @@ def _pid_alive(pid: int) -> bool:
             exit_code = wintypes.DWORD()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                 return True  # cannot tell; do not sweep
-            return exit_code.value != STILL_ACTIVE
+            # A running process always reports STILL_ACTIVE; any real exit
+            # code (0, 1, ...) means the process object has terminated, even
+            # while handles to it (e.g. subprocess.Popen) keep it queryable.
+            return exit_code.value == STILL_ACTIVE
         finally:
             kernel32.CloseHandle(handle)
     try:
