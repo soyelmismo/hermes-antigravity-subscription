@@ -1097,14 +1097,15 @@ def build_child_env(
     # token file exists, strip these variables so agy falls back to keyring auth.
     # Preserve SSH_AUTH_SOCK so agy tools can still use ssh-agent for git over SSH.
     # See soyelmismo/hermes-antigravity-subscription#18.
-    token_path = (
-        resolve_real_token_path(config_dir=config_dir)
-        if config_dir is not None
-        else resolve_real_token_path()
-    )
-    if os.name != "nt" and token_path is None:
-        for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
-            env.pop(var, None)
+    if os.name != "nt":
+        token_path = (
+            resolve_real_token_path(config_dir=config_dir)
+            if config_dir is not None
+            else resolve_real_token_path()
+        )
+        if token_path is None:
+            for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+                env.pop(var, None)
 
     apply_proxy_env(env, os.getenv("ANTIGRAVITY_PROXY"))
     return env

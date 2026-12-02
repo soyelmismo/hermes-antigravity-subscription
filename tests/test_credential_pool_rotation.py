@@ -111,6 +111,25 @@ class ConfigDirResolutionTests(unittest.TestCase):
             self.assertIs(r1_cached, r1)
             self.assertEqual(mock_q.call_count, 2)
 
+    def test_build_child_env_skips_token_lookup_on_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = {"PATH": os.environ.get("PATH", "")}
+            with (
+                patch.dict(os.environ, parent, clear=True),
+                patch.object(agy_process.os, "name", "nt"),
+                patch.object(
+                    agy_process,
+                    "resolve_real_token_path",
+                    side_effect=RuntimeError("Could not determine home directory."),
+                ) as mock_resolve,
+            ):
+                env = agy_process.build_child_env(tmp)
+                env_cfg = agy_process.build_child_env(tmp, config_dir=tmp)
+            self.assertEqual(env["HOME"], tmp)
+            self.assertEqual(env["USERPROFILE"], tmp)
+            self.assertEqual(env_cfg["HOME"], tmp)
+            mock_resolve.assert_not_called()
+
 
 class ErrorClassificationAndPoolRotationTests(unittest.TestCase):
     def test_quota_and_rate_limit_errors_enable_credential_rotation(self):
