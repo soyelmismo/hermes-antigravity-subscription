@@ -346,18 +346,43 @@ def resolve_agy_command() -> str:
     return "agy"
 
 
-def resolve_real_token_path() -> Path | None:
+def resolve_config_dir_from_api_key(api_key: str | None) -> str | None:
+    """Extract an explicit agy config directory from a pooled ``api_key``, or None.
+
+    Hermes' credential pool passes each entry's ``access_token`` via ``api_key``
+    on initial client creation and ``_swap_credential`` rotation. Placeholders
+    (``"antigravity-directsdk"``, ``"antigravity-subscription-directsdk"``)
+    return None so default env/HOME discovery runs; filesystem paths or
+    ``config_dir:<path>`` values return the expanded directory path.
+    """
+    if not isinstance(api_key, str):
+        return None
+    raw = api_key.strip()
+    if not raw:
+        return None
+    if raw.lower().startswith("config_dir:"):
+        target = raw.split(":", 1)[1].strip()
+        return str(Path(target).expanduser()) if target else None
+    if raw.startswith(("~/", "~\\", "./", "../", ".\\", "..\\")) or os.path.isabs(raw):
+        return str(Path(raw).expanduser())
+    if os.sep in raw or (os.altsep and os.altsep in raw):
+        expanded = Path(raw).expanduser()
+        if expanded.is_dir():
+            return str(expanded)
+    return None
+
+
+def resolve_real_token_path(config_dir: str | Path | None = None) -> Path | None:
     """Locate the authentic Antigravity OAuth token on the host.
 
-    ANTIGRAVITY_CONFIG_DIR is an override, not a hint: when it is set to a
-    directory without a token, the explicit configuration wins and the
-    implicit locations are not consulted. Falling through anyway would let a
-    stray /root token satisfy auth for a user who deliberately pointed
-    ANTIGRAVITY_CONFIG_DIR somewhere else.
+    An explicit ``config_dir`` (or ``ANTIGRAVITY_CONFIG_DIR``) is an override,
+    not a hint: when set to a directory without a token, it fails closed and
+    implicit locations are not consulted.
     """
-    token_dir = os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip()
+    explicit_dir = str(config_dir).strip() if config_dir is not None else ""
+    token_dir = explicit_dir or os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip()
     if token_dir:
-        config_path = Path(token_dir)
+        config_path = Path(token_dir).expanduser()
         for filename in _TOKEN_FILENAMES:
             explicit = config_path / filename
             if _is_existing_file(explicit):
@@ -379,7 +404,10 @@ def resolve_real_token_path() -> Path | None:
     return None
 
 
-def sync_isolated_token(isolated_home: str | Path) -> bool:
+def sync_isolated_token(
+    isolated_home: str | Path,
+    config_dir: str | Path | None = None,
+) -> bool:
     """Point the isolated home's oauth token at the REAL token, freshly.
 
     Multiple agy processes share one Google account (the user's own `agy`
@@ -389,7 +417,11 @@ def sync_isolated_token(isolated_home: str | Path) -> bool:
     follows the real file automatically, so this only relinks when the link
     went stale or the layout fell back to a hardlink/copy.
     """
-    real_token = resolve_real_token_path()
+    real_token = (
+        resolve_real_token_path(config_dir=config_dir)
+        if config_dir is not None
+        else resolve_real_token_path()
+    )
     if not real_token or not _is_existing_file(real_token):
         return False
     isolated_token = (
@@ -841,13 +873,20 @@ def reap_orphaned_plugin_workers() -> int:
     return reaped
 
 
-def setup_isolated_home(cwd: Path | str) -> tuple[Path, Path]:
+def setup_isolated_home(
+    cwd: Path | str,
+    config_dir: str | Path | None = None,
+) -> tuple[Path, Path]:
     """Create isolated HOME inside cwd and link authentic oauth token."""
     isolated_home = Path(cwd) / "home"
     isolated_gemini_dir = isolated_home / ".gemini" / "antigravity-cli"
     isolated_gemini_dir.mkdir(parents=True, exist_ok=True)
 
-    real_token = resolve_real_token_path()
+    real_token = (
+        resolve_real_token_path(config_dir=config_dir)
+        if config_dir is not None
+        else resolve_real_token_path()
+    )
     if real_token and _is_existing_file(real_token):
         # Reused cwd: a previous run may have selected the OTHER known
         # basename (e.g. a pre-upgrade agy1.1 run linked
@@ -895,11 +934,14 @@ def setup_isolated_home(cwd: Path | str) -> tuple[Path, Path]:
                     with contextlib.suppress(OSError):
                         shutil.copy2(real_token, isolated_token)
 
-    _link_macos_keychains(isolated_home)
+    _link_macos_keychains(isolated_home, config_dir=config_dir)
     return isolated_home, isolated_gemini_dir
 
 
-def _link_macos_keychains(isolated_home: Path) -> None:
+def _link_macos_keychains(
+    isolated_home: Path,
+    config_dir: str | Path | None = None,
+) -> None:
     """Expose the user's keychains inside the isolated HOME on macOS.
 
     agy 1.2 on macOS keeps its session in the login keychain (see
@@ -913,7 +955,11 @@ def _link_macos_keychains(isolated_home: Path) -> None:
     explicit token directory is not overridden by the keychain session (agy
     tries the keychain first).
     """
-    if sys.platform != "darwin" or os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip():
+    if (
+        sys.platform != "darwin"
+        or (config_dir is not None and str(config_dir).strip())
+        or os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip()
+    ):
         return
     real_keychains = Path.home() / "Library" / "Keychains"
     if not real_keychains.is_dir():
@@ -1026,7 +1072,10 @@ def apply_proxy_env(env: dict[str, str], proxy: str | None) -> None:
     env["NO_PROXY"] = env["no_proxy"] = ",".join(entries.values())
 
 
-def build_child_env(isolated_home: Path | str) -> dict[str, str]:
+def build_child_env(
+    isolated_home: Path | str,
+    config_dir: str | Path | None = None,
+) -> dict[str, str]:
     """Construct child environment isolating home and session storage on POSIX and Windows.
 
     Credential-looking variables from the parent (Hermes) environment are not passed to agy.
@@ -1048,7 +1097,12 @@ def build_child_env(isolated_home: Path | str) -> dict[str, str]:
     # token file exists, strip these variables so agy falls back to keyring auth.
     # Preserve SSH_AUTH_SOCK so agy tools can still use ssh-agent for git over SSH.
     # See soyelmismo/hermes-antigravity-subscription#18.
-    if os.name != "nt" and resolve_real_token_path() is None:
+    token_path = (
+        resolve_real_token_path(config_dir=config_dir)
+        if config_dir is not None
+        else resolve_real_token_path()
+    )
+    if os.name != "nt" and token_path is None:
         for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
             env.pop(var, None)
 

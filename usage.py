@@ -53,6 +53,7 @@ _cache_lock = threading.Lock()
 _refresh_lock = threading.Lock()
 _cached_usage: SubscriptionUsage | None = None
 _cached_timestamp: float = 0.0
+_cached_usage_by_dir: dict[str, tuple[SubscriptionUsage, float]] = {}
 
 
 @dataclass(frozen=True)
@@ -247,13 +248,20 @@ def parse_agy_usage(payload: Any) -> SubscriptionUsage | None:
     )
 
 
-def _query_agy_usage(timeout: float = 8.0) -> SubscriptionUsage | None:
+def _query_agy_usage(
+    timeout: float = 8.0,
+    config_dir: str | None = None,
+) -> SubscriptionUsage | None:
     """Run `agy -p "/usage" --output-format json` under an isolated HOME environment."""
     cmd = resolve_agy_command()
     tmp_dir = tempfile.mkdtemp(prefix="hermes_agy_usage_")
     try:
-        isolated_home, _ = setup_isolated_home(tmp_dir)
-        env = build_child_env(isolated_home)
+        if config_dir is not None:
+            isolated_home, _ = setup_isolated_home(tmp_dir, config_dir=config_dir)
+            env = build_child_env(isolated_home, config_dir=config_dir)
+        else:
+            isolated_home, _ = setup_isolated_home(tmp_dir)
+            env = build_child_env(isolated_home)
         res = subprocess.run(
             [cmd, "-p", "/usage", "--output-format", "json"],
             env=env,
@@ -287,6 +295,7 @@ def _query_agy_usage(timeout: float = 8.0) -> SubscriptionUsage | None:
 def fetch_subscription_usage(
     force_refresh: bool = False,
     timeout: float = 8.0,
+    config_dir: str | None = None,
 ) -> SubscriptionUsage | None:
     """Thread-safe, cached fetch of Antigravity subscription usage.
 
@@ -297,18 +306,33 @@ def fetch_subscription_usage(
     """
     global _cached_usage, _cached_timestamp
 
+    def _get_cached() -> tuple[SubscriptionUsage | None, float]:
+        if config_dir is None:
+            return _cached_usage, _cached_timestamp
+        entry = _cached_usage_by_dir.get(config_dir)
+        return entry if entry is not None else (None, 0.0)
+
+    def _set_cached(val: SubscriptionUsage, ts: float) -> None:
+        global _cached_usage, _cached_timestamp
+        if config_dir is None:
+            _cached_usage = val
+            _cached_timestamp = ts
+        else:
+            _cached_usage_by_dir[config_dir] = (val, ts)
+
     # Fast path: serve fresh cache without touching the subprocess at all.
     # The lock is held ONLY for this snapshot check — never during the subprocess
     # call, which can block for up to `timeout` seconds and would otherwise
     # serialize every caller (status bar, agent tool, slash command) behind it.
     now = time.time()
     with _cache_lock:
+        cached_val, cached_ts = _get_cached()
         if (
             not force_refresh
-            and _cached_usage is not None
-            and (now - _cached_timestamp) < USAGE_CACHE_TTL_SECONDS
+            and cached_val is not None
+            and (now - cached_ts) < USAGE_CACHE_TTL_SECONDS
         ):
-            return _cached_usage
+            return cached_val
 
     # Single-flight refresh: only one thread executes _query_agy_usage at a time.
     # Record entry timestamp before acquiring the refresh lock so any thread that
@@ -318,15 +342,19 @@ def fetch_subscription_usage(
     start_time = time.time()
     with _refresh_lock:
         with _cache_lock:
-            if _cached_usage is not None and _cached_timestamp > start_time:
-                return _cached_usage
+            cached_val, cached_ts = _get_cached()
+            if cached_val is not None and cached_ts > start_time:
+                return cached_val
 
-        usage = _query_agy_usage(timeout=timeout)
+        usage = (
+            _query_agy_usage(timeout=timeout, config_dir=config_dir)
+            if config_dir is not None
+            else _query_agy_usage(timeout=timeout)
+        )
 
         with _cache_lock:
             if usage is not None:
-                _cached_usage = usage
-                _cached_timestamp = time.time()
+                _set_cached(usage, time.time())
                 return usage
 
             if force_refresh:
@@ -336,9 +364,10 @@ def fetch_subscription_usage(
                 return None
 
             # Fallback to stale cache if available on transient failure
-            if _cached_usage is not None:
+            cached_val, _ = _get_cached()
+            if cached_val is not None:
                 logger.debug("Using stale cached usage after query failure")
-                return _cached_usage
+                return cached_val
             return None
 
 
@@ -399,9 +428,16 @@ def to_account_usage_snapshot(usage: SubscriptionUsage) -> AccountUsageSnapshot:
     )
 
 
-def get_account_usage_snapshot(force_refresh: bool = False) -> AccountUsageSnapshot | None:
+def get_account_usage_snapshot(
+    force_refresh: bool = False,
+    config_dir: str | None = None,
+) -> AccountUsageSnapshot | None:
     """Official Hermes account usage entrypoint for ProviderProfile.fetch_account_usage."""
-    usage = fetch_subscription_usage(force_refresh=force_refresh)
+    usage = (
+        fetch_subscription_usage(force_refresh=force_refresh, config_dir=config_dir)
+        if config_dir is not None
+        else fetch_subscription_usage(force_refresh=force_refresh)
+    )
     if usage is None:
         return None
     return to_account_usage_snapshot(usage)
