@@ -1269,14 +1269,26 @@ class AntigravityPluginTests(unittest.TestCase):
         verdict_billing = hook(RuntimeError("Antigravity execution failed: Your AI credits balance is too low to continue."))
         self.assertEqual(
             verdict_billing,
-            {"reason": "billing", "retryable": False, "should_fallback": True, "should_compress": False},
+            {
+                "reason": "billing",
+                "retryable": False,
+                "should_rotate_credential": True,
+                "should_fallback": True,
+                "should_compress": False,
+            },
         )
 
         # Test daily or billing cap (billing)
         verdict_cap = hook(RuntimeError("Antigravity model error: daily or billing cap reached"))
         self.assertEqual(
             verdict_cap,
-            {"reason": "billing", "retryable": False, "should_fallback": True, "should_compress": False},
+            {
+                "reason": "billing",
+                "retryable": False,
+                "should_rotate_credential": True,
+                "should_fallback": True,
+                "should_compress": False,
+            },
         )
 
         # Test account verification required (auth_permanent)

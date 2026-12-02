@@ -44,6 +44,7 @@ try:
         reap_orphaned_plugin_workers,
         register_tracked_process,
         resolve_agy_command,
+        resolve_config_dir_from_api_key,
         resolve_real_token_path,
         setup_isolated_home,
         start_stderr_drainer,
@@ -95,6 +96,7 @@ except ImportError:
         reap_orphaned_plugin_workers,
         register_tracked_process,
         resolve_agy_command,
+        resolve_config_dir_from_api_key,
         resolve_real_token_path,
         setup_isolated_home,
         start_stderr_drainer,
@@ -544,6 +546,7 @@ class AntigravityClient:
     _adopted_snapshot_id: str | None = None
     _resume_pending_id: str | None = None
     _preserve_claim = False
+    _config_dir: str | None = None
 
     def __init__(
         self,
@@ -556,6 +559,7 @@ class AntigravityClient:
         **_: Any,
     ):
         self.api_key = api_key or "antigravity-directsdk"
+        self._config_dir = resolve_config_dir_from_api_key(api_key)
         self.base_url = base_url or AGY_MARKER_BASE_URL
         self._command = command or resolve_agy_command()
         self._args = list(args or ["--output-format", "stream-json", "--disable-slash-commands"])
@@ -567,7 +571,12 @@ class AntigravityClient:
             self._cwd = self._temp_dir.name
 
         # Isolate agy state and session index from the user's real ~/.gemini/antigravity-cli
-        self._isolated_home, self._isolated_gemini_dir = setup_isolated_home(self._cwd)
+        if self._config_dir is not None:
+            self._isolated_home, self._isolated_gemini_dir = setup_isolated_home(
+                self._cwd, config_dir=self._config_dir
+            )
+        else:
+            self._isolated_home, self._isolated_gemini_dir = setup_isolated_home(self._cwd)
 
         # A Hermes process that died without close() leaves its agy worker
         # orphaned, holding a conversation open on the shared account (the
@@ -682,6 +691,18 @@ class AntigravityClient:
     def _resolve_real_token_path() -> Path | None:
         return resolve_real_token_path()
 
+    def _account_token_path(self) -> Path | None:
+        config_dir = getattr(self, "_config_dir", None)
+        if config_dir is not None:
+            return resolve_real_token_path(config_dir=config_dir) or Path(config_dir)
+        return self._resolve_real_token_path()
+
+    def _sync_token(self) -> bool:
+        config_dir = getattr(self, "_config_dir", None)
+        if config_dir is not None:
+            return sync_isolated_token(self._isolated_home, config_dir=config_dir)
+        return sync_isolated_token(self._isolated_home)
+
     def _resolve_model_and_effort(
         self,
         model: str | None,
@@ -700,7 +721,7 @@ class AntigravityClient:
         if not session_id or not session_resume_enabled():
             return None
         try:
-            account = str(self._resolve_real_token_path() or "")
+            account = str(self._account_token_path() or "")
         except Exception:
             account = ""
         return session_key(
@@ -725,6 +746,9 @@ class AntigravityClient:
         return args
 
     def _child_env(self) -> dict[str, str]:
+        config_dir = getattr(self, "_config_dir", None)
+        if config_dir is not None:
+            return build_child_env(self._isolated_home, config_dir=config_dir)
         return build_child_env(self._isolated_home)
 
     @staticmethod
@@ -979,7 +1003,13 @@ class AntigravityClient:
                 self._cwd,
             )
             self._terminate_worker_locked(keep_conversation=False)
-            self._isolated_home, self._isolated_gemini_dir = setup_isolated_home(self._cwd)
+            config_dir = getattr(self, "_config_dir", None)
+            if config_dir is not None:
+                self._isolated_home, self._isolated_gemini_dir = setup_isolated_home(
+                    self._cwd, config_dir=config_dir
+                )
+            else:
+                self._isolated_home, self._isolated_gemini_dir = setup_isolated_home(self._cwd)
             self._purge_isolated_conversations()
 
     def _note_native_block(self, messages: list[dict[str, Any]]) -> None:
@@ -1397,7 +1427,7 @@ class AntigravityClient:
             # refreshed last wins. Re-point the isolated token at the real
             # file right before every spawn so a worker never starts from a
             # stale copy ("You are not logged into Antigravity").
-            sync_isolated_token(self._isolated_home)
+            self._sync_token()
 
             cmd_args = [self._command, "--input-format", "stream-json", *self._args, *self._agent_args()]
             if conversation_id:
@@ -1535,7 +1565,7 @@ class AntigravityClient:
         # Stop must also reach concurrent oneshots, not just the worker.
         with self._lock:
             self._raise_if_cancelled()
-            sync_isolated_token(self._isolated_home)
+            self._sync_token()
             proc = subprocess.Popen(
                 cmd_args,
                 stdin=subprocess.PIPE,
@@ -1807,7 +1837,7 @@ class AntigravityClient:
                         "re-syncing token and retrying once."
                     )
                     auth_retried = True
-                    sync_isolated_token(self._isolated_home)
+                    self._sync_token()
                     with self._lock:
                         self._terminate_worker_locked(keep_conversation=True)
                     # A segmented full send restarts from part 1 in a fresh

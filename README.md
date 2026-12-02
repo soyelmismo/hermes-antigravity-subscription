@@ -347,6 +347,21 @@ agent:
   reasoning_effort: high
 ```
 
+### Multiple Accounts (Credential Pool Rotation)
+
+To rotate automatically across multiple Google Gemini Ultra / Antigravity accounts behind this single provider:
+
+1. Sign each additional account into its own `HOME` so its OAuth token does not overwrite `~/.gemini/antigravity-cli`:
+
+```bash
+mkdir -p ~/.agy-account-2 && chmod 700 ~/.agy-account-2
+HOME=~/.agy-account-2 agy
+```
+
+2. Add each account's `antigravity-cli` directory (e.g. `~/.gemini/antigravity-cli` and `~/.agy-account-2/.gemini/antigravity-cli`, or `config_dir:<path>`) as an entry in Hermes' credential pool for `antigravity-subscription-directsdk` (`auth.json`).
+
+When Hermes selects or rotates a pooled credential, `AntigravityClient` and `fetch_account_usage()` bind to that entry's config directory (failing closed if no token is present), isolate session-resume keys and usage caches per account, and mark quota/billing exhaustion and 429 rate-limit errors with `should_rotate_credential: True` so Hermes fails over to the next account before falling back to other providers.
+
 ### Subscription Quota & Usage Tracking
 
 The provider profile implements `fetch_account_usage()`, exposing subscription quota limits to Hermes `/usage`, the TUI status bar, and the desktop app via `AccountUsageSnapshot`.

@@ -277,10 +277,15 @@ class AntigravitySubscriptionDirectSDKProfile(ProviderProfile):
     ) -> Any:
         """Fetch subscription quota snapshot for /usage, status bar, and desktop."""
         try:
+            from .process import resolve_config_dir_from_api_key
             from .usage import get_account_usage_snapshot
         except ImportError:
+            from process import resolve_config_dir_from_api_key
             from usage import get_account_usage_snapshot
 
+        config_dir = resolve_config_dir_from_api_key(api_key)
+        if config_dir is not None:
+            return get_account_usage_snapshot(force_refresh=force_refresh, config_dir=config_dir)
         return get_account_usage_snapshot(force_refresh=force_refresh)
 
     def setup_status(self, **kwargs: Any) -> dict[str, Any]:
@@ -399,11 +404,38 @@ def _classify_antigravity_error(
             "credits balance is too low",
             "daily or billing cap",
             "billing cap",
+            "spend cap exceeded",
+            "spend cap reached",
+            "prepaid balance",
+            "individual quota reached",
+            "quota exceeded",
+            "weekly limit",
+            "exhausted your capacity",
+            "quota will reset",
         )
     ):
         return {
             "reason": "billing",
             "retryable": False,
+            "should_rotate_credential": True,
+            "should_fallback": True,
+            "should_compress": False,
+        }
+    if any(
+        pattern in err_str
+        for pattern in (
+            "resource_exhausted",
+            "code 429",
+            "status 429",
+            "http 429",
+            "too many requests",
+            "rate limit exceeded",
+        )
+    ):
+        return {
+            "reason": "rate_limit",
+            "retryable": True,
+            "should_rotate_credential": True,
             "should_fallback": True,
             "should_compress": False,
         }
