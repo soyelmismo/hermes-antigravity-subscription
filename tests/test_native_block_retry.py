@@ -137,6 +137,122 @@ class NativeBlockRetryTests(unittest.TestCase):
         self.assertNotIn("[HOST]", _sent(procs[0])[0])
         self.assertIsNone(client._native_block_note)
 
+    def test_retry_starts_fresh_conversation_instead_of_readopting_poisoned_snapshot(self) -> None:
+        import sqlite3
+        import tempfile
+        import client as client_module
+        from session_registry import SessionRegistry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = SessionRegistry(store_dir=Path(tmp) / "store")
+            self.addCleanup(reg.shutdown)
+            with patch.object(client_module, "get_registry", return_value=reg):
+                client = AntigravityClient()
+                self.addCleanup(client.close)
+                client._resolve_model_and_effort(MODEL, None)
+                client._agent_args()
+
+                turn1_msgs = MESSAGES[:2]
+                turn2_msgs = list(MESSAGES)
+                retry_msgs = [dict(m) for m in MESSAGES]
+                retry_msgs[-1]["content"] = MESSAGES[-1]["content"] + "\n\n" + _EMPTY_TOOL_RESPONSE_NUDGE
+
+                conv_dir = client._isolated_gemini_dir / "conversations"
+                conv_dir.mkdir(parents=True, exist_ok=True)
+                con = sqlite3.connect(conv_dir / "conv-a.db")
+                con.execute("CREATE TABLE t (x INT)")
+                con.commit()
+                con.close()
+
+                proc_worker = _proc(
+                    _answered("conv-a", "first") + _blocked("conv-a", "read_file")
+                )
+                proc_fresh = _proc(_answered("conv-b", "recovered cleanly"))
+                spawned_args: list[list[str]] = []
+
+                def fake_popen(args, *a, **kw):
+                    spawned_args.append(list(args))
+                    return proc_worker if len(spawned_args) == 1 else proc_fresh
+
+                with patch("subprocess.Popen", side_effect=fake_popen):
+                    r1 = client.chat.completions.create(
+                        model=MODEL, messages=turn1_msgs, tools=TOOLS, stream=False,
+                        hermes_session_id="sess-poison-test",
+                    )
+                    self.assertEqual(r1.choices[0].message.content, "first")
+                    self.assertEqual(len(reg), 1)
+                    key = client._session_key
+                    assert key is not None
+                    reg.publish(
+                        key,
+                        conversation_id="conv-older",
+                        history=turn1_msgs,
+                        last_assistant=None,
+                        usage_baseline={},
+                        source_db=conv_dir / "conv-a.db",
+                    )
+                    self.assertEqual(len(reg), 2)
+
+                    r2 = client.chat.completions.create(
+                        model=MODEL, messages=turn2_msgs, tools=TOOLS, stream=False,
+                        hermes_session_id="sess-poison-test",
+                    )
+                    self.assertIsNone(r2.choices[0].message.content)
+                    self.assertTrue(
+                        all(s.conversation_id != "conv-a" for s in reg._snapshots.values())
+                    )
+
+                    r3 = client.chat.completions.create(
+                        model=MODEL, messages=retry_msgs, tools=TOOLS, stream=False,
+                        hermes_session_id="sess-poison-test",
+                    )
+                    self.assertEqual(r3.choices[0].message.content, "recovered cleanly")
+
+                self.assertEqual(len(spawned_args), 2)
+                self.assertNotIn("--conversation", spawned_args[1])
+                retry_prompt = _sent(proc_fresh)[0]
+                self.assertIn("HEADLESS INFERENCE MODE", retry_prompt)
+                self.assertTrue(retry_prompt.endswith(_NATIVE_BLOCK_NOTE), retry_prompt[-400:])
+
+    def test_fatal_native_block_drops_poisoned_conversation_snapshots(self) -> None:
+        import sqlite3
+        import tempfile
+        import client as client_module
+        from session_registry import SessionRegistry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = SessionRegistry(store_dir=Path(tmp) / "store")
+            self.addCleanup(reg.shutdown)
+            with patch.object(client_module, "get_registry", return_value=reg):
+                client = AntigravityClient()
+                self.addCleanup(client.close)
+                client._resolve_model_and_effort(MODEL, None)
+                client._agent_args()
+
+                conv_dir = client._isolated_gemini_dir / "conversations"
+                conv_dir.mkdir(parents=True, exist_ok=True)
+                con = sqlite3.connect(conv_dir / "conv-a.db")
+                con.execute("CREATE TABLE t (x INT)")
+                con.commit()
+                con.close()
+
+                proc_worker = _proc(
+                    _answered("conv-a", "ok") + _blocked("conv-a", "read_file", prefix="Checking...")
+                )
+                with patch("subprocess.Popen", return_value=proc_worker):
+                    client.chat.completions.create(
+                        model=MODEL, messages=MESSAGES[:2], tools=TOOLS, stream=False,
+                        hermes_session_id="sess-fatal-drop",
+                    )
+                    self.assertEqual(len(reg), 1)
+                    stream = client.chat.completions.create(
+                        model=MODEL, messages=list(MESSAGES), tools=TOOLS, stream=True,
+                        hermes_session_id="sess-fatal-drop",
+                    )
+                    with self.assertRaises(NativeToolProtocolError):
+                        list(stream)
+                self.assertEqual(len(reg), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
