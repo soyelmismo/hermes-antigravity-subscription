@@ -738,6 +738,19 @@ class SessionRegistry:
             rows.pop(snapshot_id, None)
             self._delete_files(snapshot_id, directory)
 
+    def drop_conversation(self, conversation_id: str | None) -> None:
+        """Forget every snapshot belonging to ``conversation_id``."""
+        if not conversation_id:
+            return
+        directory = self._store()
+        with self._index_locked(directory) as rows:
+            doomed = [
+                sid for sid, row in rows.items() if row.get("conversation_id") == conversation_id
+            ]
+            for sid in doomed:
+                rows.pop(sid, None)
+                self._delete_files(sid, directory)
+
     def lookup(
         self, key: str, messages: Sequence[dict[str, Any]], owner: Any = None
     ) -> SessionSnapshot | None:

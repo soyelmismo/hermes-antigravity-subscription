@@ -982,8 +982,25 @@ class AntigravityClient:
             self._isolated_home, self._isolated_gemini_dir = setup_isolated_home(self._cwd)
             self._purge_isolated_conversations()
 
+    def _discard_poisoned_snapshots(self) -> None:
+        """Drop registry snapshots for a conversation that attempted native tools."""
+        with self._lock:
+            conv_id = self._worker_conversation_id
+            snap_ids = [sid for sid in (self._session_snapshot_id, self._adopted_snapshot_id) if sid]
+            self._session_snapshot_id = None
+            self._adopted_snapshot_id = None
+        if not conv_id and not snap_ids:
+            return
+        with contextlib.suppress(Exception):
+            registry = get_registry()
+            if conv_id and hasattr(registry, "drop_conversation"):
+                registry.drop_conversation(conv_id)
+            for sid in dict.fromkeys(snap_ids):
+                registry.drop(sid)
+
     def _note_native_block(self, messages: list[dict[str, Any]]) -> None:
         """Schedule a corrective prompt while the blocked stream still owns the worker."""
+        self._discard_poisoned_snapshots()
         with self._lock:
             self._native_block_note = list(messages)
 
@@ -1647,16 +1664,21 @@ class AntigravityClient:
                 self._worker_lock.release()
                 raise
             try:
-                self._maybe_adopt_session(
-                    self._session_key_for(
-                        extra_kwargs.get("hermes_session_id"),
-                        resolved_model,
-                        effort,
-                        messages_list,
-                    ),
+                session_key_val = self._session_key_for(
+                    extra_kwargs.get("hermes_session_id"),
+                    resolved_model,
+                    effort,
                     messages_list,
                 )
                 native_block_retry = self._take_native_block_note(messages_list) and bool(tools)
+                if native_block_retry:
+                    # Start a fresh conversation on corrective retry instead of re-adopting
+                    # a snapshot of the bloated/poisoned conversation.
+                    with self._lock:
+                        self._session_key = session_key_val
+                        self._adopted_snapshot_id = None
+                else:
+                    self._maybe_adopt_session(session_key_val, messages_list)
                 retry_note = "\n\n" + _NATIVE_BLOCK_NOTE if native_block_retry else ""
                 with self._lock:
                     worker_alive = self._worker_proc is not None and self._worker_proc.poll() is None
@@ -1666,7 +1688,9 @@ class AntigravityClient:
                         if worker_alive
                         else getattr(self, "_conversation_last_assistant", None)
                     )
-                    is_continuation = _messages_match_prefix(ref_history, messages_list)
+                    is_continuation = (
+                        not native_block_retry and _messages_match_prefix(ref_history, messages_list)
+                    )
                     conv_id_to_resume = self._worker_conversation_id if is_continuation else None
                     if (
                         conv_id_to_resume

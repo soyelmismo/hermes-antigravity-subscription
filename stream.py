@@ -1359,6 +1359,8 @@ class AntigravityStream(Iterator[Any]):
                                 and not self._native_block_retry
                                 and (self._buffer_tool_turns or (not has_content and not has_tool_calls))
                             ):
+                                if self.is_worker and hasattr(self.client, "_discard_poisoned_snapshots"):
+                                    self.client._discard_poisoned_snapshots()
                                 raise NativeToolProtocolError(
                                     "Antigravity native tool protocol failure: "
                                     f"blocked {tool_name!r}. Use Hermes tool calls, not agy native tools."
