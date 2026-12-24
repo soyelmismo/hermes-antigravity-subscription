@@ -1279,6 +1279,24 @@ class AntigravityPluginTests(unittest.TestCase):
             {"reason": "billing", "retryable": False, "should_fallback": True, "should_compress": False},
         )
 
+        # Bare google RESOURCE_EXHAUSTED 429 (no window, meter full) is a
+        # transient rate limit, not a billing wall.
+        verdict_429 = hook(RuntimeError(
+            "Antigravity model error: RESOURCE_EXHAUSTED (code 429): "
+            "Resource has been exhausted (e.g. check quota)."
+        ))
+        self.assertEqual(
+            verdict_429,
+            {"reason": "rate_limit", "retryable": True, "should_rotate_credential": True,
+             "should_fallback": True, "should_compress": False},
+        )
+        # A 429 that does name a quota window or credit wall stays unclaimed
+        # (credits/billing text is already handled above; a named window is
+        # left to the core rules).
+        self.assertIsNone(hook(RuntimeError(
+            "RESOURCE_EXHAUSTED (code 429): quota exceeded for quota metric 'Generate Content'"
+        )))
+
         # Test account verification required (auth_permanent)
         verdict_verify = hook(RuntimeError("Verify your account to continue: https://g.co/verify"))
         self.assertEqual(
@@ -1325,6 +1343,15 @@ class AntigravityPluginTests(unittest.TestCase):
         self.assertEqual(classified_auth.reason, FailoverReason.auth_permanent)
         self.assertFalse(classified_auth.retryable)
         self.assertFalse(classified_auth.should_fallback)
+
+        # Test bare google RESOURCE_EXHAUSTED 429 → retryable rate limit (not billing)
+        err_429 = RuntimeError(
+            "Antigravity model error: RESOURCE_EXHAUSTED (code 429): "
+            "Resource has been exhausted (e.g. check quota)."
+        )
+        classified_429 = classify_api_error(err_429, provider="antigravity-subscription-directsdk", model="gemini-4-neon")
+        self.assertEqual(classified_429.reason, FailoverReason.rate_limit)
+        self.assertTrue(classified_429.retryable)
 
         # Test headless unprompted tool denial and context cancellation does NOT classify as context_overflow
         err_headless = RuntimeError(
